@@ -58,10 +58,14 @@ fn main() -> anyhow::Result<()> {
     let _output_compile_c =  std::process::Command::new("sh").current_dir(&fortran_build_dir)
         .args([
             "-c",
-            &format!("gcc -g -c -O2 -fPIC -ffast-math {project_dir_str}/src/kernel/muskingum/c_mc/muskingumcunge.c")])
+            // -fno-math-errno lets sqrtf inline without changing results; -ffp-contract=off
+            // keeps FMA fusion from breaking bit-parity with the Fortran kernel
+            &format!("gcc -g -c -O2 -fPIC -Wall -fno-math-errno -ffp-contract=off {project_dir_str}/src/kernel/muskingum/c_mc/muskingumcunge.c")])
         .output().expect("C compilation failed");
 
-    println!("{_output_compile_c:#?}");
+    for line in String::from_utf8_lossy(&_output_compile_c.stderr).lines() {
+        println!("cargo:warning={line}");
+    }
 
     let mut fortran_obj_files = String::new();
     for file in [

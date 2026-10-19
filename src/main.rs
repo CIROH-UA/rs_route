@@ -295,47 +295,36 @@ mod tests {
         }
     }
 
+    /// Fields of `b` that differ from `a` by more than `tolerance` (relative,
+    /// with a small absolute floor so values near zero compare sensibly).
+    fn result_mismatches(
+        a: &muskingum::MuskingumCungeResult,
+        b: &muskingum::MuskingumCungeResult,
+        tolerance: f32,
+    ) -> Vec<String> {
+        let close = |x: f32, y: f32| (x - y).abs() <= tolerance * x.abs().max(y.abs()).max(1e-3);
+        [
+            ("qdc", a.qdc, b.qdc),
+            ("velc", a.velc, b.velc),
+            ("depthc", a.depthc, b.depthc),
+            ("ck", a.ck, b.ck),
+            ("cn", a.cn, b.cn),
+            ("x", a.x, b.x),
+        ]
+        .into_iter()
+        .filter(|&(_, x, y)| !close(x, y))
+        .map(|(name, x, y)| format!("{name}: expected {x}, got {y}"))
+        .collect()
+    }
+
     fn assert_results_close(
         a: &muskingum::MuskingumCungeResult,
         b: &muskingum::MuskingumCungeResult,
         tolerance: f32,
         label: &str,
     ) {
-        let rel_diff = |a: f32, b: f32| {
-            if a == 0.0 && b == 0.0 {
-                0.0
-            } else {
-                ((a - b) / a).abs()
-            }
-        };
-        let flow_diff = rel_diff(a.qdc, b.qdc);
-        let vel_diff = rel_diff(a.velc, b.velc);
-        let depth_diff = rel_diff(a.depthc, b.depthc);
-
-        assert!(
-            flow_diff < tolerance,
-            "{}: flow differs by {:.1}% (got {}, expected {})",
-            label,
-            flow_diff * 100.0,
-            b.qdc,
-            a.qdc,
-        );
-        assert!(
-            vel_diff < tolerance,
-            "{}: velocity differs by {:.1}% (got {}, expected {})",
-            label,
-            vel_diff * 100.0,
-            b.velc,
-            a.velc,
-        );
-        assert!(
-            depth_diff < tolerance,
-            "{}: depth differs by {:.1}% (got {}, expected {})",
-            label,
-            depth_diff * 100.0,
-            b.depthc,
-            a.depthc,
-        );
+        let mismatches = result_mismatches(a, b, tolerance);
+        assert!(mismatches.is_empty(), "{label}: {}", mismatches.join(", "));
     }
 
     /// The two Fortran kernels (modernized and legacy) should produce
@@ -360,29 +349,62 @@ mod tests {
         assert_results_close(&rs, &f_mod, tolerance, "RouteRs vs TRouteModernized");
     }
 
-    /// The C kernel uses double precision internally and a different secant method
-    /// structure, so it can diverge more than the other three. This test documents
-    /// the current level of divergence without enforcing a tight tolerance.
+    /// Sweep the C kernel against Fortran across flow regimes and channel edge
+    /// cases: zero side slope, overbank flow, no floodplain, channel losses,
+    /// no flow, and bw >= tw.
     #[test]
-    fn test_c_kernel_produces_output() {
-        let input = make_test_input();
-        let result = MuskingumCungeKernel::CMuskingumCunge.exec(&input, false);
+    fn test_kernel_equivalence_c_vs_fortran_sweep() {
+        let base = make_test_input();
+        let mut cases = Vec::new();
+        for &(qup, quc, qdp, ql) in &[
+            (5.0, 6.0, 4.5, 0.5),
+            (0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 0.01),
+            (500.0, 800.0, 450.0, 20.0),
+            (5000.0, 9000.0, 4000.0, 100.0),
+            (5.0, 6.0, 4.5, -50.0),
+            (5.0, 6.0, 4.5, -2.0),
+            (10.0, 2.0, 8.0, 0.0),
+        ] {
+            for &depthp in &[0.0, 0.5, 3.0, 50.0] {
+                for &(cs, bw, tw, tw_cc) in &[
+                    (1.0, 10.0, 100.0, 120.0),
+                    (0.0, 10.0, 100.0, 120.0),
+                    (0.5, 10.0, 20.0, 0.0),
+                    (0.5, 10.0, 10.0, 60.0),
+                    (0.5, 30.0, 10.0, 60.0),
+                ] {
+                    cases.push(muskingum::MuskingumCungeInput {
+                        qup,
+                        quc,
+                        qdp,
+                        ql,
+                        depthp,
+                        cs,
+                        bw,
+                        tw,
+                        tw_cc,
+                        ..base
+                    });
+                }
+            }
+        }
+        cases.push(muskingum::MuskingumCungeInput { dt: 3600.0, dx: 50.0, ..base });
 
-        // Should produce non-zero, positive results
+        let mut failures = Vec::new();
+        for (i, input) in cases.iter().enumerate() {
+            let f = MuskingumCungeKernel::TRouteModernized.exec(input, true);
+            let c = MuskingumCungeKernel::CMuskingumCunge.exec(input, true);
+            for m in result_mismatches(&f, &c, 1e-4) {
+                failures.push(format!("case {i} {m}"));
+            }
+        }
         assert!(
-            result.qdc > 0.0,
-            "C kernel flow should be positive, got {}",
-            result.qdc
-        );
-        assert!(
-            result.velc > 0.0,
-            "C kernel velocity should be positive, got {}",
-            result.velc
-        );
-        assert!(
-            result.depthc > 0.0,
-            "C kernel depth should be positive, got {}",
-            result.depthc
+            failures.is_empty(),
+            "{} of {} cases diverge:\n{}",
+            failures.len(),
+            cases.len(),
+            failures.join("\n")
         );
     }
 
@@ -394,6 +416,7 @@ mod tests {
             MuskingumCungeKernel::RouteRs,
             MuskingumCungeKernel::TRouteModernized,
             MuskingumCungeKernel::TRouteLegacy,
+            MuskingumCungeKernel::CMuskingumCunge,
         ];
         let mut flow_sums: Vec<(MuskingumCungeKernel, f64)> = Vec::new();
 

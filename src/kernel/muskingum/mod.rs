@@ -9,7 +9,6 @@ pub mod rs_route {
     #[allow(clippy::too_many_arguments, non_snake_case, unused)]
     pub mod mc_kernel;
 }
-#[allow(clippy::too_many_arguments, non_snake_case)]
 pub mod c_mc;
 
 //     type, bind(c) :: muskingum_cunge_input_t
@@ -81,8 +80,8 @@ pub struct MuskingumCungeInput {
 ///         float qdc;
 ///         float velc;
 ///         float depthc;
-///         float cn;
 ///         float ck;
+///         float cn;
 ///         float X;
 ///     } QVD_float;
 ///
@@ -141,7 +140,7 @@ impl MuskingumCungeKernel {
                 calculate_courant
             ),
             MuskingumCungeKernel::CMuskingumCunge => {
-                call_kernel!(c_mc::submuskingcunge, input, calculate_courant)
+                c_mc::muskingum_cunge(input, calculate_courant)
             }
         }
     }
