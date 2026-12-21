@@ -32,6 +32,9 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
 
     integer :: iter
     integer :: maxiter, tries
+    logical :: converged, stalled
+    real(prec) :: qref, h_seed, h_low, h_last, qmc
+    logical :: collapsed
     real(prec) :: mindepth, aerror, rerror
     real(prec) :: R, twl, h_1, h, h_0, Qj, Qj_0
 
@@ -67,13 +70,33 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
         !call hydro_stop("In MUSKINGCUNGE() - Error in channel coefficients")
     end if
 
+    !* Restart depths for a collapsed search, computed only when one collapses.
+    qref = max(qup, quc, qdp, ql)
+    h_seed = 0.0_prec
+    h_low  = 0.0_prec
+    h_last = 0.0_prec
+
     depthc = max(depthp, 0.0_prec)
     h     = (depthc * 1.33_prec) + mindepth !1.50 of  depthc
     h_0   = (depthc * 0.67_prec)            !0.50 of depthc
 
+    !* Decide from the inputs only. qdc is intent(out): its value on entry is
+    !* undefined (the bind(c) caller passes 0.0; a Fortran caller may pass the
+    !* previous call's result, or nothing at all once the compiler drops the store).
     if(ql .gt. 0.0_prec .or. qup .gt. 0.0_prec .or. quc .gt. 0.0_prec &
-        .or. qdp .gt. 0.0_prec .or. qdc .gt. 0.0_prec) then  !only solve if there's water to flux
+        .or. qdp .gt. 0.0_prec) then  !only solve if there's water to flux
 110 continue
+
+        !* Qj_0 = 0 is the reference's (MUSKINGCUNGE.f90 label 110), lost in the
+        !* port; interval 1 forms X from it on the first pass. The rest are here
+        !* so every intent(inout) actual is defined before its first use.
+        stalled = .false.
+        Qj_0 = 0.0_prec
+        Qj   = 0.0_prec
+        C1   = 0.0_prec
+        C2   = 0.0_prec
+        C3   = 0.0_prec
+        C4   = 0.0_prec
 
         !Uncomment next two lines for old initialization
         !WPC = 0.0_prec
@@ -95,14 +118,19 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
             call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
                 qdp, ql, qup, quc, h, 2, Qj, C1, C2, C3, C4, X)
 
+            !* Neither branch may set h_1 = h: a zero step reads as convergence
+            !* below, which publishes the iterate as if it were a root.
             if(Qj_0-Qj .ne. 0.0_prec) then
                 h_1 = h - ((Qj * (h_0 - h))/(Qj_0 - Qj)) !update h, 3rd estimate
 
+                !* Negative step means the root is below the bracket, so halve
+                !* towards zero; expanding h upwards moved away from it.
                 if(h_1 .lt. 0.0_prec) then
-                    h_1 = h
+                    h_1 = 0.5_prec * h
                 endif
             else
-                h_1 = h
+                h_1 = h            !* degenerate slope; repeating it reproduces it
+                stalled = .true.
             endif
 
             if(h .gt. 0.0_prec) then
@@ -121,18 +149,80 @@ subroutine muskingcungenwm(dt, qup, quc, qdp, ql, dx, bw, tw, twcc,&
             if( h .lt. mindepth) then  ! exit loop if depth is very small
                 goto 111
             endif
+            if( stalled ) then
+                goto 111
+            endif
         end do !*do while (rerror .gt. 0.01 .and. ....
 111    continue
 
-        if(iter .ge. maxiter) then
+        !* Seeded near zero depth the search settles on the equation's degenerate
+        !* root (celerity about zero, C3 = 1), where the segment passes its own
+        !* previous outflow whatever arrives. The step tests accept that root; the
+        !* residual does not, since at a root the Muskingum estimate and the Manning
+        !* flow agree. Restart from wide-rectangle normal depths, widest section
+        !* first. A repeat landing is a steep root, not a collapse, only if the
+        !* Manning flow there carries at least half the estimate.
+        qmc = (C1*qup) + (C2*quc) + (C3*qdp) + C4
+        collapsed = (qref .gt. 0.0_prec) .and. (abs(Qj) .gt. 0.1_prec * abs(qmc)) .and. &
+                    (abs(Qj) .gt. 0.01_prec)
+        if (h_last .gt. 0.0_prec .and. abs(h - h_last) .le. 0.05_prec * max(h, mindepth) &
+            .and. Qj .le. 0.5_prec * abs(qmc)) then
+            collapsed = .false.
+        endif
+        if (collapsed .and. tries .le. 4) then
+            tries = tries + 1
+            h_last = h
+            if (h_seed .eq. 0.0_prec) then
+                h_seed = (qref * n / (bw * sqrt(s0)))**0.6_prec
+                h_low  = (qref * n / (max(twcc, tw, bw) * sqrt(s0)))**0.6_prec
+            endif
+            select case (tries)
+            case (1)
+                h = h_low
+            case (2)
+                h = sqrt(h_low * h_seed)
+            case (3)
+                h = h_seed
+            case default
+                h = 4.0_prec * h_seed
+            end select
+            h_0   = h * 0.67_prec
+            h     = h * 1.33_prec
+            maxiter = maxiter + 25
+            aerror = 0.01_prec
+            rerror = 1.0_prec
+            goto 110
+        endif
+
+        !* iter alone is not failure: the loop can meet its tolerance on the
+        !* same pass that takes iter to maxiter. A stall is never convergence.
+        converged = (.not. stalled) .and. &
+            ((rerror .le. 0.01_prec) .or. (aerror .lt. mindepth))
+
+        if(.not. converged .and. (stalled .or. iter .ge. maxiter)) then
             tries = tries + 1
 
             if(tries .le. 4) then  ! expand the search space
                 h     =  h * 1.33_prec
                 h_0   =  h_0 * 0.67_prec
                 maxiter = maxiter + 25 !and increase the number of allowable iterations
+                !* Restart the error measures with the search. Left at the values the
+                !* failed pass ended on (rerror = aerror = 0 after a stall), they can
+                !* already meet the loop test, so the loop body is skipped and the
+                !* expanded guess is published with the C1..C4 just zeroed at label 110.
+                rerror = 1.0_prec
+                aerror = 0.01_prec
                 goto 110
             endif
+
+            !* Search abandoned. Publishing h returns it as next step's depthp,
+            !* re-seeding the same failing search, so hold the previous depth.
+            !* Both intervals, in order: interval 2 forms X from interval 1's C1..C4.
+            h = max(depthp, mindepth)
+            call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
+                qdp, ql, qup, quc, h, 1, Qj_0, C1, C2, C3, C4, X)
+            call secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
+                qdp, ql, qup, quc, h, 2, Qj, C1, C2, C3, C4, X)
                     !print*, "Musk Cunge WARNING: Failure to converge"
                     !print*, 'RouteLink index:', idx + linkls_s(my_id+1) - 1
                     !print*, "id,err,iters,tries",PC*ncc))/(WP+WPC))) * &
@@ -207,7 +297,12 @@ subroutine secant2_h(z, bw, bfd, twcc, s0, n, ncc, dt, dx, &
     real(prec), intent(in) :: dt, dx
     real(prec), intent(in) :: qdp, ql, qup, quc
     real(prec), intent(in) :: h
-    real(prec), intent(out) :: Qj, C1, C2, C3, C4, X
+    !* NOT intent(out): interval 1 reads Qj, and interval 2 reads C1..C4, before
+    !* assigning them. Declaring them intent(out) let the compiler treat the
+    !* caller's stores as dead and delete them, so the reads picked up whatever
+    !* the stack held and the published depth depended on call order.
+    real(prec), intent(inout) :: Qj, C1, C2, C3, C4
+    real(prec), intent(out) :: X
     integer,    intent(in) :: interval
 
     real(prec) :: twl, AREA, WP, R
@@ -356,14 +451,20 @@ subroutine courant(h, bfd, bw, twcc, ncc, s0, n, z, dx, dt, ck, cn)
     call hydraulic_geometry(h, bfd, bw, twcc, z, &
         twl, R, AREA, AREAC, WP, WPC, h_lt_bf, h_gt_bf)
 
-    ck = max(0.0_prec,((sqrt(s0)/n) &
-        * ((5.0_prec/3.0_prec)*R**(2.0_prec/3.0_prec) &
-        - ((2.0_prec/3.0_prec)*R**(5.0_prec/3.0_prec) &
-        * (2.0_prec*sqrt(1.0_prec + z*z)/(bw+2.0_prec*h_lt_bf*z)))) &
-        * AREA &
-        + ((sqrt(s0)/(ncc))*(5.0_prec/3.0_prec) &
-        * (h_gt_bf)**(2.0_prec/3.0_prec))*AREAC) &
-        / (AREA+AREAC))
+    !* At h = 0 the area-weighted mean below is 0/0; MAX(0, NaN) is
+    !* processor dependent (gfortran returns 0, others may return NaN).
+    if ((AREA + AREAC) .gt. 0.0_prec) then
+        ck = max(0.0_prec,((sqrt(s0)/n) &
+            * ((5.0_prec/3.0_prec)*R**(2.0_prec/3.0_prec) &
+            - ((2.0_prec/3.0_prec)*R**(5.0_prec/3.0_prec) &
+            * (2.0_prec*sqrt(1.0_prec + z*z)/(bw+2.0_prec*h_lt_bf*z)))) &
+            * AREA &
+            + ((sqrt(s0)/(ncc))*(5.0_prec/3.0_prec) &
+            * (h_gt_bf)**(2.0_prec/3.0_prec))*AREAC) &
+            / (AREA+AREAC))
+    else
+        ck = 0.0_prec
+    endif
 
     cn = ck * (dt/dx)
 
